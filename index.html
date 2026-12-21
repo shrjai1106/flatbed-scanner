@@ -67,7 +67,7 @@ input[type=range]{width:100%;accent-color:var(--acc);height:28px}
 dialog{border:0;border-radius:16px;padding:0;background:#0f1112;color:#fff;width:min(720px,94vw)}
 dialog::backdrop{background:rgba(0,0,0,.7)}
 .cam{position:relative}
-.cam video{width:100%;display:block;max-height:70vh;background:#000}
+.cam video{width:100%;display:block;max-height:70vh;background:#000;object-fit:contain}
 .cam canvas{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
 .camctl{display:flex;gap:8px;padding:12px;justify-content:space-between}
 .camctl button{background:#2a2f33;color:#fff;border-color:#2a2f33}
@@ -176,7 +176,7 @@ const FILTERS = [
 ];
 const MAX_SRC = 3000;      // longest side kept from the photo
 const MAX_OUT = 2400;      // longest side of a flattened page
-const DETECT = 640;        // working size for edge detection
+const DETECT = 560;        // working size for edge detection
 
 // ---------- state ----------
 let src = null;            // HTMLCanvasElement with the (capped) photo
@@ -228,8 +228,18 @@ function isConvex(q){
 }
 
 // ---------- edge detection (own take on ScannerEngine.detectBorder) ----------
-function detectQuad(canvas){
-  const scale = Math.min(1, DETECT / Math.max(canvas.width, canvas.height));
+// Gather candidate quads from several edge and brightness maps, then score each one
+// on how page-like it is. `fast` trims the passes for the live camera preview.
+function lineHit(a, b, c, d){
+  // intersection of line a-b with line c-d, or null when (nearly) parallel
+  const r = {x:b.x-a.x, y:b.y-a.y}, s = {x:d.x-c.x, y:d.y-c.y};
+  const den = r.x*s.y - r.y*s.x;
+  if (Math.abs(den) < 1e-6) return null;
+  const t = ((c.x-a.x)*s.y - (c.y-a.y)*s.x) / den;
+  return {x:a.x + t*r.x, y:a.y + t*r.y};
+}
+function detectQuad(canvas, fast=false){
+  const scale = Math.min(1, (fast ? 360 : DETECT) / Math.max(canvas.width, canvas.height));
   const m = [];                                   // mats to free
   const keep = x => (m.push(x), x);
   try {
@@ -238,58 +248,199 @@ function detectQuad(canvas){
     cv.resize(rgba, small, new cv.Size(Math.round(canvas.width*scale), Math.round(canvas.height*scale)), 0, 0, cv.INTER_AREA);
     const gray = keep(new cv.Mat());
     cv.cvtColor(small, gray, cv.COLOR_RGBA2GRAY);
-    const area = gray.rows * gray.cols;
+    const W = gray.cols, H = gray.rows, area = W*H, minSide = Math.min(W, H);
+    const odd = v => Math.max(3, Math.round(v) | 1);
+    const rect = s => keep(cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(s, s)));
+
+    // "Whiteness" = brightness minus saturation: paper is bright and colourless,
+    // which separates it from wood, skin, clothes and coloured clutter.
+    const rgb = keep(new cv.Mat()), hsv = keep(new cv.Mat());
+    cv.cvtColor(small, rgb, cv.COLOR_RGBA2RGB);
+    cv.cvtColor(rgb, hsv, cv.COLOR_RGB2HSV);
+    const hs = keep(new cv.MatVector()); cv.split(hsv, hs);
+    const sat = keep(hs.get(1)), val = keep(hs.get(2));
+    const white = keep(new cv.Mat()); cv.subtract(val, sat, white);
 
     // Close first so printed text melts into the paper and only the sheet's outline stays.
-    const closed = keep(new cv.Mat());
-    const k9 = keep(cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(9,9)));
-    cv.morphologyEx(gray, closed, cv.MORPH_CLOSE, k9, new cv.Point(-1,-1), 3);
+    const kText = rect(odd(minSide * 0.02));
+    const closed = keep(new cv.Mat()), closedW = keep(new cv.Mat());
+    cv.morphologyEx(gray, closed, cv.MORPH_CLOSE, kText, new cv.Point(-1,-1), 2);
+    cv.morphologyEx(white, closedW, cv.MORPH_CLOSE, kText, new cv.Point(-1,-1), 2);
     cv.GaussianBlur(closed, closed, new cv.Size(5,5), 0);
+    cv.GaussianBlur(closedW, closedW, new cv.Size(5,5), 0);
 
-    const candidates = [];
-    // Pass A: Canny edges
-    for (const [lo,hi] of [[30,90],[60,180]]){
+    const bins = [];
+    const k3 = rect(3);
+    const cannies = fast ? [[closedW,30,90],[closed,30,90]]
+                         : [[closedW,25,75],[closedW,50,150],[closed,25,75],[closed,50,150]];
+    for (const [srcM,lo,hi] of cannies){
       const e = keep(new cv.Mat());
-      cv.Canny(closed, e, lo, hi);
-      cv.dilate(e, e, keep(cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(3,3))));
-      candidates.push(e);
+      cv.Canny(srcM, e, lo, hi);
+      cv.dilate(e, e, k3);
+      bins.push(e);
     }
-    // Pass B: bright-region threshold (paper is usually the brightest big thing)
-    const t = keep(new cv.Mat());
-    cv.threshold(closed, t, 0, 255, cv.THRESH_BINARY + cv.THRESH_OTSU);
-    candidates.push(t);
+    const kOpens = fast ? [rect(odd(minSide*0.06))] : [rect(odd(minSide*0.04)), rect(odd(minSide*0.09))];
+    for (const srcM of fast ? [closedW] : [closedW, closed]){
+      const t = keep(new cv.Mat());
+      const otsu = cv.threshold(srcM, t, 0, 255, cv.THRESH_BINARY + cv.THRESH_OTSU);
+      // Paper is usually the brightest thing, so stricter cut-offs peel it off a merely light table.
+      for (const lvl of fast ? [otsu, otsu + (255-otsu)*0.4] : [otsu, otsu + (255-otsu)*0.33, otsu + (255-otsu)*0.6]){
+        const b = keep(new cv.Mat());
+        cv.threshold(srcM, b, lvl, 255, cv.THRESH_BINARY);
+        bins.push(b);
+        // Opening snaps the bridges where the page touches a white table edge.
+        for (const kOpen of kOpens){
+          const o = keep(new cv.Mat());
+          cv.morphologyEx(b, o, cv.MORPH_OPEN, kOpen);
+          bins.push(o);
+        }
+      }
+    }
 
-    let best = null, bestArea = 0;
-    for (const bin of candidates){
-      const contours = keep(new cv.MatVector()), hier = keep(new cv.Mat());
+    // ---- candidates ----
+    const edge = minSide * 0.02;
+    const nearBorder = p => p.x < edge || p.y < edge || p.x > W-1-edge || p.y > H-1-edge;
+    const clamp = p => ({x:Math.min(W-1, Math.max(0, p.x)), y:Math.min(H-1, Math.max(0, p.y))});
+    const quads = [];
+    const addQuad = pts => { const q = order(pts.map(clamp)); if (isConvex(q)) quads.push(q); };
+    const fromPoly = pts => {
+      if (pts.length === 4) return addQuad(pts);
+      if (pts.length === 5){
+        // A corner running off the photo shows up as two points on the border:
+        // rebuild it where the neighbouring edges meet.
+        for (let i=0;i<5;i++){
+          const a = pts[i], b = pts[(i+1)%5];
+          if (!(nearBorder(a) && nearBorder(b))) continue;
+          const x = lineHit(pts[(i+4)%5], a, pts[(i+2)%5], b);
+          if (!x) continue;
+          addQuad([x, pts[(i+2)%5], pts[(i+3)%5], pts[(i+4)%5]]);
+        }
+      }
+    };
+    const approx = (curve, peri) => {
+      for (const eps of [0.015,0.025,0.04,0.06]){
+        const ap = new cv.Mat();
+        cv.approxPolyDP(curve, ap, eps*peri, true);
+        const pts = [];
+        for (let r=0;r<ap.rows;r++) pts.push({x:ap.data32S[r*2], y:ap.data32S[r*2+1]});
+        ap.delete();
+        if (pts.length === 4 || pts.length === 5) fromPoly(pts);
+        if (pts.length <= 4) break;
+      }
+    };
+    for (const bin of bins){
+      const contours = new cv.MatVector(), hier = new cv.Mat();
       cv.findContours(bin, contours, hier, cv.RETR_LIST, cv.CHAIN_APPROX_SIMPLE);
       for (let i=0;i<contours.size();i++){
         const c = contours.get(i);
-        const a = cv.contourArea(c);
-        if (a < area*0.12 || a <= bestArea){ c.delete(); continue; }
-        const hull = new cv.Mat(); cv.convexHull(c, hull);
-        const peri = cv.arcLength(hull, true);
-        let quadPts = null;
-        for (const eps of [0.02,0.03,0.04,0.06]){
-          const ap = new cv.Mat();
-          cv.approxPolyDP(hull, ap, eps*peri, true);
-          if (ap.rows === 4){
-            quadPts = [];
-            for (let r=0;r<4;r++) quadPts.push({x:ap.data32S[r*2], y:ap.data32S[r*2+1]});
-          }
-          ap.delete();
-          if (quadPts) break;
+        if (cv.contourArea(c) >= area*0.06){
+          const hull = new cv.Mat(); cv.convexHull(c, hull);
+          const peri = cv.arcLength(hull, true);
+          approx(hull, peri);
+          approx(c, peri);
+          hull.delete();
         }
-        hull.delete(); c.delete();
-        if (!quadPts) continue;
-        const q = order(quadPts);
-        // reject quads hugging the whole frame (usually the photo border, not a page)
-        const hugs = q.every(p => p.x<3 || p.y<3 || p.x>gray.cols-4 || p.y>gray.rows-4);
-        if (hugs || !isConvex(q)) continue;
-        best = q; bestArea = a;
+        c.delete();
+      }
+      contours.delete(); hier.delete();
+    }
+
+    // ---- line candidates: straight page edges, paired up and intersected ----
+    // Works when the page outline leaks into a white table or runs off the photo.
+    const support = keep(new cv.Mat());            // edge map used to check each side
+    {
+      const eA = keep(new cv.Mat()), eB = keep(new cv.Mat());
+      cv.Canny(closedW, eA, 20, 60);
+      cv.Canny(closed, eB, 20, 60);
+      cv.bitwise_or(eA, eB, support);
+      const segs = keep(new cv.Mat());
+      cv.HoughLinesP(support, segs, 1, Math.PI/180, fast ? 30 : 25, minSide*0.12, minSide*0.03);
+      cv.dilate(support, support, rect(5));
+      // merge collinear segments into lines: angle in [0,180), offset rho
+      const lines = [];
+      for (let i=0;i<segs.rows;i++){
+        const [x1,y1,x2,y2] = segs.data32S.slice(i*4, i*4+4);
+        const len = Math.hypot(x2-x1, y2-y1);
+        let th = Math.atan2(y2-y1, x2-x1); if (th < 0) th += Math.PI; if (th >= Math.PI) th -= Math.PI;
+        const nx = -Math.sin(th), ny = Math.cos(th), rho = x1*nx + y1*ny;
+        const hit = lines.find(L => {
+          let dth = Math.abs(L.th - th); dth = Math.min(dth, Math.PI - dth);
+          return dth < 0.06 && Math.abs(L.nx*x1 + L.ny*y1 - L.rho) < minSide*0.025 && Math.abs(L.nx*x2 + L.ny*y2 - L.rho) < minSide*0.025;
+        });
+        if (hit) { hit.len += len; if (len > hit.best){ hit.best = len; Object.assign(hit, {a:{x:x1,y:y1}, b:{x:x2,y:y2}}); } }
+        else lines.push({th, nx, ny, rho, len, best:len, a:{x:x1,y:y1}, b:{x:x2,y:y2}});
+      }
+      const lim = fast ? 6 : 9;
+      const horiz = lines.filter(L => L.th < Math.PI/4 || L.th > 3*Math.PI/4).sort((a,b)=>b.len-a.len).slice(0, lim);
+      const vert  = lines.filter(L => L.th >= Math.PI/4 && L.th <= 3*Math.PI/4).sort((a,b)=>b.len-a.len).slice(0, lim);
+      const mx = W*0.08, my = H*0.08;
+      for (let i=0;i<horiz.length;i++) for (let j=i+1;j<horiz.length;j++)
+      for (let k=0;k<vert.length;k++) for (let l=k+1;l<vert.length;l++){
+        const h1 = horiz[i], h2 = horiz[j], v1 = vert[k], v2 = vert[l];
+        const pts = [lineHit(h1.a,h1.b,v1.a,v1.b), lineHit(h1.a,h1.b,v2.a,v2.b), lineHit(h2.a,h2.b,v2.a,v2.b), lineHit(h2.a,h2.b,v1.a,v1.b)];
+        if (pts.some(p => !p || p.x < -mx || p.y < -my || p.x > W-1+mx || p.y > H-1+my)) continue;
+        addQuad(pts);
       }
     }
-    if (!best) return null;
+
+    // ---- scoring, on a small copy of the whiteness map ----
+    // A page is brighter than the band just outside it, even inside,
+    // roughly rectangular, and not pinned to the photo border.
+    const ss = Math.min(1, 200 / Math.max(W, H));
+    const sw = Math.max(8, Math.round(W*ss)), sh = Math.max(8, Math.round(H*ss));
+    const wS = keep(new cv.Mat()); cv.resize(white, wS, new cv.Size(sw, sh), 0, 0, cv.INTER_AREA);
+    const ringK = rect(odd(Math.min(sw, sh) * 0.05));
+    const mask = keep(cv.Mat.zeros(sh, sw, cv.CV_8UC1)), grown = keep(new cv.Mat()), ring = keep(new cv.Mat());
+    const mean = keep(new cv.Mat()), sd = keep(new cv.Mat());
+    const seen = new Set();
+    let best = null, bestScore = 0;
+    for (const q of quads){
+      const key = q.map(p => `${Math.round(p.x/4)},${Math.round(p.y/4)}`).join('|');
+      if (seen.has(key)) continue; seen.add(key);
+      const qa = Math.abs(q.reduce((s,p,i)=>{ const n=q[(i+1)%4]; return s + p.x*n.y - n.x*p.y; }, 0)) / 2;
+      const af = qa / area;
+      if (af < 0.06 || af > 0.97) continue;
+      mask.setTo(new cv.Scalar(0));
+      const poly = cv.matFromArray(4, 1, cv.CV_32SC2, q.flatMap(p => [Math.round(p.x*ss), Math.round(p.y*ss)]));
+      const polys = new cv.MatVector(); polys.push_back(poly);
+      cv.fillPoly(mask, polys, new cv.Scalar(255));
+      poly.delete(); polys.delete();
+      cv.dilate(mask, grown, ringK);
+      cv.subtract(grown, mask, ring);
+      cv.meanStdDev(wS, mean, sd, mask);
+      const inside = mean.data64F[0], spread = sd.data64F[0];
+      const outside = cv.countNonZero(ring) > 10 ? cv.mean(wS, ring)[0] : inside;
+      const contrast = inside - outside;
+      const c = contrast > 0 ? contrast : -contrast * 0.25;
+      const onBorder = q.filter(nearBorder).length;
+      // How much of each side runs along a real edge (the photo border is not one).
+      let sideSum = 0, sideMin = 1;
+      for (let k=0;k<4;k++){
+        const a = q[k], b = q[(k+1)%4]; let on = 0, n = 0;
+        for (let t=0.06;t<=0.94;t+=0.04){
+          const x = Math.round(a.x + (b.x-a.x)*t), y = Math.round(a.y + (b.y-a.y)*t);
+          if (x<0||y<0||x>=W||y>=H) continue; n++;
+          if (support.data[y*W + x]) on++;
+        }
+        const f = n ? on/n : 0; sideSum += f; sideMin = Math.min(sideMin, f);
+      }
+      const edgeFit = 0.5*(sideSum/4) + 0.5*sideMin;
+      let maxCos = 0;
+      for (let k=0;k<4;k++){
+        const a = q[(k+3)%4], b = q[k], d = q[(k+1)%4];
+        const v1 = {x:a.x-b.x, y:a.y-b.y}, v2 = {x:d.x-b.x, y:d.y-b.y};
+        maxCos = Math.max(maxCos, Math.abs((v1.x*v2.x + v1.y*v2.y) / (Math.hypot(v1.x,v1.y)*Math.hypot(v2.x,v2.y) + 1e-6)));
+      }
+      const score = (c + 2)
+        * Math.sqrt(af)
+        * (0.4 + inside/255)
+        * [1, 0.85, 0.55, 0.3, 0.15][onBorder]
+        * Math.pow(0.1 + edgeFit, 1.5)
+        * Math.max(0.1, 1 - 1.3*Math.max(0, maxCos - 0.1))
+        / (1 + spread/40);
+      if (score > bestScore){ bestScore = score; best = q; }
+    }
+    if (!best || bestScore < 1.5) return null;
     return best.map(p => ({x:p.x/scale, y:p.y/scale}));
   } finally { m.forEach(x => x.delete()); }
 }
@@ -666,20 +817,34 @@ $('camBtn').onclick = async ()=>{
   const v = $('video'); v.srcObject = stream; await v.play();
   $('camDlg').showModal();
   const work = document.createElement('canvas'), ov = $('camOv'), ox = ov.getContext('2d');
-  camTimer = setInterval(()=>{
-    if (!cvReady || !v.videoWidth) return;
+  // Re-run detection as soon as the last run finishes, so slow phones don't pile up work.
+  const tick = ()=>{
+    if (!stream) return;
+    if (!cvReady || !v.videoWidth){ camTimer = setTimeout(tick, 150); return; }
+    const t0 = performance.now();
     const s = 480/Math.max(v.videoWidth, v.videoHeight);
     work.width = Math.round(v.videoWidth*s); work.height = Math.round(v.videoHeight*s);
     work.getContext('2d').drawImage(v,0,0,work.width,work.height);
-    const q = detectQuad(work);
-    ov.width = work.width; ov.height = work.height;
-    ox.clearRect(0,0,ov.width,ov.height);
-    if (q){ ox.strokeStyle='#ff5a36'; ox.lineWidth=3; ox.fillStyle='rgba(255,90,54,.18)';
-      ox.beginPath(); q.forEach((p,i)=>i?ox.lineTo(p.x,p.y):ox.moveTo(p.x,p.y)); ox.closePath(); ox.fill(); ox.stroke(); }
-  }, 250);
+    const q = detectQuad(work, true);
+    // Map frame pixels to where the video is actually drawn (object-fit: contain letterboxes it).
+    const dpr = window.devicePixelRatio || 1;
+    const box = ov.getBoundingClientRect(), vr = v.getBoundingClientRect();
+    const fitS = Math.min(vr.width / v.videoWidth, vr.height / v.videoHeight);
+    const offX = vr.left - box.left + (vr.width - v.videoWidth*fitS) / 2;
+    const offY = vr.top - box.top + (vr.height - v.videoHeight*fitS) / 2;
+    const k = fitS / s;
+    ov.width = Math.round(box.width*dpr); ov.height = Math.round(box.height*dpr);
+    ox.setTransform(dpr,0,0,dpr,0,0);
+    ox.clearRect(0,0,box.width,box.height);
+    if (q){ ox.strokeStyle='#ff5a36'; ox.lineWidth=3; ox.fillStyle='rgba(255,90,54,.18)'; ox.lineJoin='round';
+      ox.beginPath(); q.forEach((p,i)=>{ const x=offX+p.x*k, y=offY+p.y*k; i?ox.lineTo(x,y):ox.moveTo(x,y); });
+      ox.closePath(); ox.fill(); ox.stroke(); }
+    camTimer = setTimeout(tick, Math.max(120, (performance.now()-t0) * 1.5));
+  };
+  tick();
 };
 function stopCam(){
-  clearInterval(camTimer); stream?.getTracks().forEach(t=>t.stop()); stream=null;
+  clearTimeout(camTimer); stream?.getTracks().forEach(t=>t.stop()); stream=null;
   if ($('camDlg').open) $('camDlg').close();
 }
 $('camClose').onclick = stopCam;
